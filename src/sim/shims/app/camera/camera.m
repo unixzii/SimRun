@@ -7,7 +7,6 @@
 #include <mach-o/dyld.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include "camera.h"
 #include "privacy.h"
@@ -373,36 +372,44 @@ static const SRCameraAPI kCameraAPI = {
 };
 
 static void load_camera_dylib(void) {
-  Dl_info info;
-  if (!dladdr((const void *)load_camera_dylib, &info) || !info.dli_fname) {
-    return;
-  }
-  NSString *path = [@(info.dli_fname).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"camera.dylib"];
-  void *handle = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
-  SRCameraInstallFn install = handle ? (SRCameraInstallFn)dlsym(handle, SRCAMERA_INSTALL) : NULL;
-  if (!install) {
-    fprintf(stderr, "[camera] can't load %s: %s\n", path.fileSystemRepresentation, dlerror() ?: "no " SRCAMERA_INSTALL);
-    return;
-  }
-  static SRCameraAPI api;
-  api = kCameraAPI;
-  api.verbose = gVerbose;
-  api.isApp = SRProcessRole() == SRRoleApp;
-  install(&api);
-  CAM_LOG("camera.dylib installed\n");
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    Dl_info info;
+    if (!dladdr((const void *)load_camera_dylib, &info) || !info.dli_fname) {
+      return;
+    }
+    NSString *path = [@(info.dli_fname).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"camera.dylib"];
+    void *handle = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    SRCameraInstallFn install = handle ? (SRCameraInstallFn)dlsym(handle, SRCAMERA_INSTALL) : NULL;
+    if (!install) {
+      fprintf(stderr, "[camera] can't load %s: %s\n", path.fileSystemRepresentation, dlerror() ?: "no " SRCAMERA_INSTALL);
+      return;
+    }
+    static SRCameraAPI api;
+    api = kCameraAPI;
+    api.verbose = gVerbose;
+    api.isApp = SRProcessRole() == SRRoleApp;
+    install(&api);
+    CAM_LOG("camera.dylib installed\n");
+  });
 }
 
-// Each image dyld loads, and those loaded already: load camera.dylib with the first that brings AVCaptureDevice. Its
-// own load calls back in on this thread, hence the recursive lock.
+// Each image dyld loads lazily: never call dlopen() directly inside an add-image callback because dyld invokes it
+// while holding its loaders read lock, which AB-BA deadlocks against any concurrent dlopen() (which takes apiLock
+// before loadersLock, e.g. mute.m's background CoreAudio load). Schedule camera.dylib outside the callback instead.
 static void image_loaded(const struct mach_header *mh, intptr_t slide) {
-  static pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
-  static BOOL loaded;
-  pthread_mutex_lock(&lock);
-  if (!loaded && objc_getClass("AVCaptureDevice")) {
-    loaded = YES;
-    load_camera_dylib();
+  static _Atomic int scheduled;
+  if (atomic_load(&scheduled)) {
+    return;
   }
-  pthread_mutex_unlock(&lock);
+  if (!objc_getClass("AVCaptureDevice")) {
+    return;
+  }
+  if (atomic_exchange(&scheduled, 1) == 0) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      load_camera_dylib();
+    });
+  }
 }
 
 void SRCameraStart(void) {
@@ -419,5 +426,9 @@ void SRCameraStart(void) {
   gSourceLoop = loop && *loop && strcmp(loop, "0") != 0;
 
   SRTCCRegister(&kCameraTCCService);
-  _dyld_register_func_for_add_image(image_loaded);
+  if (objc_getClass("AVCaptureDevice")) {
+    load_camera_dylib();
+  } else {
+    _dyld_register_func_for_add_image(image_loaded);
+  }
 }
